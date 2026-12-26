@@ -79,6 +79,10 @@ class VolkswagenNAElectricVehicle(ElectricVehicle, VolkswagenNAVehicle):
     Represents a Volkswagen electric vehicle.
     """
 
+    # Whether the battery status of the charge summary has delivered a range for this vehicle. From then on it is the
+    # only source of the range of a battery electric vehicle, and the range in the vehicle status is no longer used.
+    battery_range_seen: bool = False
+
     def __init__(
         self,
         vin: Optional[str] = None,

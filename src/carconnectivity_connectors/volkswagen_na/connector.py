@@ -85,7 +85,7 @@ except ImportError:
     pass
 
 if TYPE_CHECKING:
-    from typing import Dict, List, Optional, Any, Union, TypeVar
+    from typing import Dict, List, Optional, Any, Union, TypeVar, Tuple
 
     UnitVar = TypeVar("UnitVar", bound=GenericUnit)
 
@@ -684,6 +684,36 @@ class Connector(BaseConnector):
             )  # To ensure that the state gets updated even if only the status changes but not the timestamp
             attribute._set_value(value=value, measured=captured_at)  # pylint: disable=protected-access
 
+    @staticmethod
+    def _is_battery_electric(vehicle: GenericVehicle) -> bool:
+        """
+        Whether the vehicle drives on its battery alone, so the battery status describes its whole range.
+        """
+        return isinstance(vehicle, VolkswagenNAElectricVehicle) and not isinstance(vehicle, VolkswagenNACombustionVehicle)
+
+    def _update_range(self, vehicle: GenericVehicle, drive: GenericDrive, value: Optional[float], captured_at: datetime, unit: Length) -> None:
+        """
+        Sets the range of the vehicle's only drive, which is also the total range of the vehicle.
+
+        Args:
+            vehicle (GenericVehicle): The vehicle the drive belongs to.
+            drive (GenericDrive): The drive to update.
+            value (Optional[float]): The range, or None when the API did not report one.
+            captured_at (datetime): The timestamp when the value was captured.
+            unit (Length): The unit of the value.
+
+        Returns:
+            None
+        """
+        if value is not None:
+            self.update_float(drive.range, value, captured_at, unit=unit)
+            drive.range.precision = 1
+            self.update_float(vehicle.drives.total_range, value, captured_at, unit=unit)
+            vehicle.drives.total_range.precision = 1
+        else:
+            drive.range._set_value(None, measured=captured_at, unit=Length.KM)  # pylint: disable=protected-access
+            vehicle.drives.total_range._set_value(None)  # pylint: disable=protected-access
+
     def fetch_vehicles(self) -> None:
         """
         Fetches the list of vehicles from the Volkswagen Connect API and updates the garage with new vehicles.
@@ -1020,6 +1050,8 @@ class Connector(BaseConnector):
                 LOG.debug("Promoting %s to VolkswagenNACombustionVehicle object for %s", vehicle.__class__.__name__, vin)
                 vehicle = VolkswagenNACombustionVehicle(garage=self.car_connectivity.garage, origin=vehicle)
                 self.car_connectivity.garage.replace_vehicle(vin, vehicle)
+            # (value, captured_at, unit) of the vehicle status range while it waits for the battery status, see below
+            held_back_range: Optional[Tuple[Optional[float], datetime, Length]] = None
             if "powerStatus" in data and data["powerStatus"] is not None:
                 power_status = data["powerStatus"]
 
@@ -1049,20 +1081,21 @@ class Connector(BaseConnector):
                     drive.type._set_value(engine_type)  # pylint: disable=protected-access
                     vehicle.drives.add_drive(drive)
                 if "cruiseRange" in power_status and power_status["cruiseRange"] is not None:
-                    self.update_float(
-                        drive.range, float(power_status["cruiseRange"]), captured_at, unit=Length.KM if power_status["cruiseRangeUnits"] == "KM" else Length.MI
-                    )
-                    drive.range.precision = 1
-                    self.update_float(
-                        vehicle.drives.total_range,
-                        float(power_status["cruiseRange"]),
-                        captured_at,
-                        unit=Length.KM if power_status["cruiseRangeUnits"] == "KM" else Length.MI,
-                    )
-                    vehicle.drives.total_range.precision = 1
+                    status_range: Optional[float] = float(power_status["cruiseRange"])
+                    status_range_unit: Length = Length.KM if power_status["cruiseRangeUnits"] == "KM" else Length.MI
                 else:
-                    drive.range._set_value(None, measured=captured_at, unit=Length.KM)  # pylint: disable=protected-access
-                    vehicle.drives.total_range._set_value(None)  # pylint: disable=protected-access
+                    status_range = None
+                    status_range_unit = Length.KM
+                if self._is_battery_electric(vehicle):
+                    # For a battery electric vehicle the range the car and the myVW app show comes with the battery
+                    # status of the charge summary fetched further down. cruiseRange can be stale for these vehicles
+                    # (an ID. Buzz reported the same 243 km for six months while its state of charge moved between
+                    # 9 % and 100 %), so it is only the fallback for a vehicle whose battery status has not delivered a
+                    # range, and is held back until that is known instead of being published first.
+                    if not vehicle.battery_range_seen:
+                        held_back_range = (status_range, captured_at, status_range_unit)
+                else:
+                    self._update_range(vehicle, drive, status_range, captured_at, status_range_unit)
 
                 if (
                     "fuelPercentRemaining" in power_status
@@ -1677,6 +1710,23 @@ class Connector(BaseConnector):
                         drive = vehicle.drives.drives["primary"]
                         self.update_float(drive.level, float(battery_status["currentSOCPct"]), captured_at)
                         drive.level.precision = 1
+                    cruising_range = battery_status.get("cruisingRange")
+                    if (
+                        self._is_battery_electric(vehicle)
+                        and "primary" in vehicle.drives.drives
+                        and isinstance(cruising_range, dict)
+                        and cruising_range.get("range") is not None
+                        and cruising_range.get("engineType", "electric") == "electric"
+                        # a battery status that reports a failure is not a measurement: the last range stays instead
+                        and str(battery_status.get("status", "SUCCESS")).upper() == "SUCCESS"
+                    ):
+                        # The range the car and the myVW app show. The EV endpoints are metric (compare chargeRate), so
+                        # this is km whatever unit the vehicle status uses.
+                        self._update_range(vehicle, vehicle.drives.drives["primary"], float(cruising_range["range"]), captured_at, Length.KM)
+                        vehicle.battery_range_seen = True
+                if held_back_range is not None and not vehicle.battery_range_seen and "primary" in vehicle.drives.drives:
+                    # The battery status has not delivered a range for this vehicle: use the one from the vehicle status.
+                    self._update_range(vehicle, vehicle.drives.drives["primary"], *held_back_range)
 
                 if "chargingStatus" in charge_data and charge_data["chargingStatus"] is not None:
                     charging_status = charge_data["chargingStatus"]
