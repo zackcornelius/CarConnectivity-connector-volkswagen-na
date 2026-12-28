@@ -216,6 +216,11 @@ class Connector(BaseConnector):
         if "country" in config:
             countrypart = config["country"]
         self.base_url = f"https://b-h-s.spr.{countrypart}00.p.con-veh.net"
+        # Unit the climate summary is asked for. VW translates the target temperature between Celsius and Fahrenheit
+        # with its own table, one degree Fahrenheit per half degree Celsius (77 °F stands for 24.5 °C, not 25 °C), so
+        # a value converted with the exact formula is not the one VW shows in Celsius, and 23 °C goes out as 73.5 °F.
+        # A Celsius market reads Celsius; the settings change then writes the unit the summary reported.
+        self._climate_unit_query: str = "?tempUnit=celsius" if str(countrypart).lower() == "ca" else ""
         self.session.retries = 3
         self.session.timeout = 180
 
@@ -1345,7 +1350,7 @@ class Connector(BaseConnector):
                 vehicle.lights.enabled = False
 
             if isinstance(vehicle, VolkswagenNAElectricVehicle):
-                climate_url = self.base_url + f"/ev/v1/vehicle/{vehicle.uuid}/climate/summary"
+                climate_url = self.base_url + f"/ev/v1/vehicle/{vehicle.uuid}/climate/summary{self._climate_unit_query}"
                 climate_data: Dict[str, Any] | None = self._fetch_data(climate_url, self.session, token=token)
                 if climate_data and "data" in climate_data:
                     climate_data = climate_data["data"]
